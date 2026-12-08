@@ -1,0 +1,99 @@
+name: SoftwareInc.Deutsch independent snapshot (read-only)
+# This workflow never writes to main, branches, or project data.
+on:
+  push:
+    branches: [snapshot/20261208]
+
+permissions:
+  contents: read
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact review head and all branch history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Fetch all repository branches and tags (never push)
+        run: git fetch --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+      - name: Prepare, inspect, and restore-test source archive and Git bundle
+        shell: bash
+        env:
+          BACKUP_REPO: T-RAR/SoftwareInc.Deutsch
+          BACKUP_SHA: ${{ github.sha }}
+        run: |
+          python - <<'PY'
+          from datetime import datetime, timezone
+          import hashlib, json, os, pathlib, re, subprocess, tempfile, zipfile
+
+          dest = pathlib.Path('backup')
+          dest.mkdir(exist_ok=True)
+          repo = os.environ['BACKUP_REPO']
+          wrapper_sha = os.environ['BACKUP_SHA']
+          sha = None
+          def run(*cmd, cwd=None):
+              return subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd).stdout.strip()
+          assert run('git','rev-parse','HEAD') == wrapper_sha, 'Unexpected backup wrapper commit'
+          sha = run('git','rev-parse','HEAD^')
+          assert len(sha) == 40, 'Missing snapshot parent commit'
+          refs = run('git','for-each-ref','--format=%(refname) %(objectname)','refs/remotes/origin','refs/tags')
+          refs_lines = [dict(ref=x.split(' ',1)[0], commit=x.split(' ',1)[1]) for x in refs.splitlines() if ' ' in x]
+          paths = run('git','ls-tree','-r','--name-only',sha).splitlines()
+          dangerous = re.compile(r'(^|/)(\.env($|\.)|id_rsa($|\.)|id_ed25519($|\.)|[^/]*\.(pem|p12|pfx|p8|kdbx|key)$|[^/]*credentials[^/]*$)',re.I)
+          flagged = [p for p in paths if dangerous.search(p)]
+          if flagged:
+              raise SystemExit('Refuse to archive potentially sensitive tracked filenames: ' + repr(flagged[:25]))
+          # High-confidence token signatures in reachable commits; no contents printed.
+          scan = subprocess.run(['git','log','--all','-p','--no-ext-diff','--pretty=format:'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True)
+          signatures = [
+              rb'ghp_[A-Za-z0-9]{30,}',rb'github_pat_[A-Za-z0-9_]{40,}',
+              rb'-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----',
+              rb'AKIA[0-9A-Z]{16}',rb'sk-[A-Za-z0-9]{40,}'
+          ]
+          for sig in signatures:
+              if re.search(sig,scan.stdout):
+                  raise SystemExit('Potential secret signature detected in Git history; bundle blocked (content suppressed).')
+          zip_path = dest / ('SoftwareInc.Deutsch_source_at_' + sha[:12] + '.zip')
+          # git archive records exact tracked content; no .git or local untracked files.
+          subprocess.run(['git','archive','--format=zip','--output='+str(zip_path.resolve()),sha],check=True)
+          with zipfile.ZipFile(zip_path) as z:
+              invalid = z.testzip()
+              assert invalid is None, 'ZIP CRC mismatch'
+              zip_files = sorted(x for x in z.namelist() if not x.endswith('/'))
+              assert len(zip_files) > 0 and 'README.md' in zip_files
+          bundle = dest / ('SoftwareInc.Deutsch_full_refs_' + sha[:12] + '.bundle')
+          subprocess.run(['git','bundle','create',str(bundle.resolve()),'--all'],check=True)
+          subprocess.run(['git','bundle','verify',str(bundle.resolve())],check=True,capture_output=True)
+          with tempfile.TemporaryDirectory() as test:
+              clone = pathlib.Path(test) / 'restored.git'
+              subprocess.run(['git','clone','--mirror',str(bundle.resolve()),str(clone)],check=True,capture_output=True)
+              restored_refs = run('git','--git-dir='+str(clone),'show-ref')
+              assert sha in restored_refs, 'Work branch HEAD not restored'
+              assert len(restored_refs.splitlines()) >= len(refs_lines) - 1
+          outputs = {}
+          for f in (zip_path,bundle):
+              outputs[f.name] = {'sha256':hashlib.sha256(f.read_bytes()).hexdigest(),'size_bytes':f.stat().st_size}
+          manifest={
+              'schema_version':1,'repository':repo,'snapshot_commit':sha,
+              'created_utc':datetime.now(timezone.utc).isoformat(),
+              'tracked_files':len(paths),'zip_files':len(zip_files),
+              'refs':refs_lines,'artifacts':outputs,
+              'checks':{'zip_crc':'passed','git_bundle_verify':'passed','mirror_restore':'passed','tracked_sensitive_names':'none_detected','history_token_signatures':'none_detected_limited_regex'},
+              'limitations':['Only Git-tracked files and reachable Git ref history; no PC-local user data or off-repository sources.',
+                             'Signature scanning cannot guarantee a complete secrets audit.']
+          }
+          manifest_path=dest/'MANIFEST.json'
+          manifest_path.write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
+          checksums='\n'.join(f"{h['sha256']}  {n}" for n,h in sorted(outputs.items()))+'\n'
+          (dest/'SHA256SUMS.txt').write_text(checksums,encoding='utf-8')
+          print('SNAPSHOT_OK',len(paths),len(zip_files),sum(x['size_bytes'] for x in outputs.values()))
+          PY
+      - name: Upload recoverable snapshot (temporary GitHub Actions artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: softwareinc-deutsch-consolidation-${{ github.sha }}
+          path: backup/
+          if-no-files-found: error
+          retention-days: 7
